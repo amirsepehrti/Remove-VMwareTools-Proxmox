@@ -1,0 +1,8 @@
+# Generated logs and reports from the cleanup script
+*.log
+*.report.txt
+VMwareTools-Removal-*.txt
+
+# Windows cruft
+Thumbs.db
+desktop.ini
