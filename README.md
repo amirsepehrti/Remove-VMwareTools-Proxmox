@@ -121,14 +121,32 @@ Then **reboot** the VM.
 
 ### Robust registry deletion
 
-Registry keys can be stubborn. The script deletes them in three escalating tiers:
+Registry keys can be stubborn. The script deletes them in four escalating tiers:
 
 1. `Remove-Item` (fast)
 2. `reg.exe delete /f` — handles the long‑standing *"Cannot delete a subkey tree"*
    `Remove-Item` bug
 3. `reg.exe delete /f` **as `NT AUTHORITY\SYSTEM`** (via a throwaway scheduled task) —
-   handles ACL‑protected subkeys such as a service's `\Enum` subkey, where
+   handles SYSTEM‑owned subkeys such as a service's `\Enum` subkey, where
    Administrators only have *Read* but SYSTEM has *Full Control*
+4. **Take ownership + delete in‑process** — for subkeys owned by
+   `TrustedInstaller` where even SYSTEM gets *Access denied*. The script enables
+   `SeTakeOwnershipPrivilege`, recursively takes ownership and grants Full
+   Control, then deletes the tree (e.g. the `vm3dmp_loader` service key).
+
+### Locked files
+
+If a file is still locked (e.g. `vmStatsProvider.dll` held by a performance‑counter
+host), the script schedules it for deletion on the **next reboot** (`MoveFileEx`
+with `MOVEFILE_DELAY_UNTIL_REBOOT`) instead of failing, and reports it under
+*Scheduled for deletion on REBOOT*.
+
+### Always finishes & stays open
+
+The whole run is wrapped so the **final report always prints** even if a step
+throws, ending with a one‑line summary — `Removed / Errors / Skipped / Reboot‑pending` —
+and a *Press Enter to close* prompt (suppressed with `-NoPause`, which the `.cmd`
+launcher passes because it keeps its own window open).
 
 ---
 

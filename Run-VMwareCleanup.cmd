@@ -54,7 +54,7 @@ if errorlevel 2 (
 )
 
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Remove-VMwareTools-Proxmox.ps1" -Force
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Remove-VMwareTools-Proxmox.ps1" -Force -NoPause
 
 echo.
 echo ============================================================

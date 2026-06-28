@@ -40,6 +40,10 @@
 .PARAMETER LogPath
     Path of the log file (defaults to the system drive root).
 
+.PARAMETER NoPause
+    Do not wait for a key press at the end. Use this when launching from a
+    wrapper (e.g. the .cmd) that already keeps the window open.
+
 .EXAMPLE
     .\Remove-VMwareTools-Proxmox.ps1 -DryRun      # see what it would do, change nothing
 .EXAMPLE
@@ -53,10 +57,46 @@ param(
     [switch]$DryRun,
     [switch]$SkipMsiUninstall,
     [switch]$SkipDrivers,
+    [switch]$NoPause,
     [string]$LogPath = "$env:SystemDrive\VMwareTools-Removal-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
 )
 
 $ErrorActionPreference = 'Continue'
+
+# --------------------------------------------------------------------------- #
+#  Win32 helpers (compiled once):                                             #
+#    * EnablePrivilege - to take ownership of TrustedInstaller-owned reg keys #
+#    * MoveFileEx      - to schedule locked files for deletion on reboot      #
+# --------------------------------------------------------------------------- #
+if (-not ('VmwCleanup.Native' -as [type])) {
+    Add-Type -Namespace VmwCleanup -Name Native -MemberDefinition @'
+        [DllImport("advapi32.dll", SetLastError=true)]
+        static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+        [DllImport("advapi32.dll", SetLastError=true)]
+        static extern bool LookupPrivilegeValue(string host, string name, out long luid);
+        [DllImport("advapi32.dll", SetLastError=true)]
+        static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TOKPRIV1LUID newst, int len, IntPtr prev, IntPtr relen);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+
+        [StructLayout(LayoutKind.Sequential, Pack=1)]
+        public struct TOKPRIV1LUID { public int Count; public long Luid; public int Attr; }
+
+        public static bool EnablePrivilege(string priv) {
+            IntPtr tok;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return false;
+            TOKPRIV1LUID tp = new TOKPRIV1LUID();
+            tp.Count = 1; tp.Attr = 0x2;
+            if (!LookupPrivilegeValue(null, priv, out tp.Luid)) return false;
+            return AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+        public static extern bool MoveFileEx(string src, string dst, int flags);
+'@
+}
+[void][VmwCleanup.Native]::EnablePrivilege('SeTakeOwnershipPrivilege')
+[void][VmwCleanup.Native]::EnablePrivilege('SeRestorePrivilege')
+[void][VmwCleanup.Native]::EnablePrivilege('SeBackupPrivilege')
 
 # --------------------------------------------------------------------------- #
 #  Report container + logging                                                 #
@@ -74,6 +114,7 @@ $Report = [ordered]@{
     RegistryRemoved      = @()
     RegistryNotFound     = @()
     FilesRemoved         = @()
+    ScheduledForReboot   = @()
     RunKeysRemoved       = @()
     GhostDevicesRemoved  = @()
     Failures             = @()
@@ -115,10 +156,57 @@ function Invoke-RegDeleteAsSystem {
     }
 }
 
-# Robust registry-key delete with three escalating tiers:
-#   1) Remove-Item            (fast, but buggy on some keys)
-#   2) reg.exe delete /f      (handles the Remove-Item subkey-tree bug)
-#   3) reg.exe delete as SYSTEM (handles ACL-protected subkeys, e.g. \Enum)
+# Recursively take ownership (Administrators) and grant Full Control on a
+# registry key and every subkey. Needed for keys whose subkey (e.g. a service's
+# \Enum) is owned by TrustedInstaller, where even SYSTEM gets "Access denied".
+function Set-RegKeyFullControlRecursive {
+    param([Microsoft.Win32.RegistryKey]$Hive, [string]$SubPath)
+    $me     = [System.Security.Principal.WindowsIdentity]::GetCurrent().User       # current (elevated) user
+    $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')  # BUILTIN\Administrators
+
+    # 1) take ownership -> set owner to the current user. Setting the owner to
+    #    yourself is always permitted once SeTakeOwnershipPrivilege is enabled
+    #    (setting it to a group you are not a member of is not).
+    try {
+        $k = $Hive.OpenSubKey($SubPath,
+                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                [System.Security.AccessControl.RegistryRights]::TakeOwnership)
+        if ($k) {
+            $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
+            $acl.SetOwner($me); $k.SetAccessControl($acl); $k.Close()
+        }
+    } catch {}
+
+    # 2) grant Full Control to the current user and to Administrators
+    try {
+        $k = $Hive.OpenSubKey($SubPath,
+                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                [System.Security.AccessControl.RegistryRights]::ChangePermissions)
+        if ($k) {
+            $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+            $acl.ResetAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+                        $me,'FullControl','ContainerInherit','None','Allow')))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+                        $admins,'FullControl','ContainerInherit','None','Allow')))
+            $k.SetAccessControl($acl); $k.Close()
+        }
+    } catch {}
+
+    # 3) recurse into children (readable now that we granted ourselves access)
+    try {
+        $k = $Hive.OpenSubKey($SubPath)
+        if ($k) {
+            $names = $k.GetSubKeyNames(); $k.Close()
+            foreach ($n in $names) { Set-RegKeyFullControlRecursive -Hive $Hive -SubPath "$SubPath\$n" }
+        }
+    } catch {}
+}
+
+# Robust registry-key delete with four escalating tiers:
+#   1) Remove-Item              (fast, but buggy on some keys)
+#   2) reg.exe delete /f        (handles the Remove-Item subkey-tree bug)
+#   3) reg.exe delete as SYSTEM (handles SYSTEM-owned subkeys, e.g. \Enum)
+#   4) take ownership + delete  (handles TrustedInstaller-owned subkeys)
 function Remove-RegistryKeyRobust {
     param([string]$Path)
 
@@ -139,11 +227,61 @@ function Remove-RegistryKeyRobust {
     $out = & reg.exe delete "$regPath" /f 2>&1
     if (-not (Test-Path $Path)) { return }
 
-    # Tier 3 - escalate to SYSTEM (ACL-protected subkeys such as \Enum)
+    # Tier 3 - escalate to SYSTEM (SYSTEM-owned subkeys such as \Enum)
     $sysResult = Invoke-RegDeleteAsSystem -RegPath $regPath
     if (-not (Test-Path $Path)) { return }
 
-    throw "Remove-Item failed ($orig); reg.exe failed ($out); SYSTEM delete returned '$sysResult'. Key has an ACL-protected subkey that even SYSTEM cannot remove."
+    # Tier 4 - take ownership recursively, then delete in-process
+    $hive = $null; $sub = $null
+    switch -regex ($regPath) {
+        '^HKLM\\(.+)$' { $hive = [Microsoft.Win32.Registry]::LocalMachine; $sub = $matches[1] }
+        '^HKCU\\(.+)$' { $hive = [Microsoft.Win32.Registry]::CurrentUser;  $sub = $matches[1] }
+        '^HKCR\\(.+)$' { $hive = [Microsoft.Win32.Registry]::ClassesRoot;  $sub = $matches[1] }
+        '^HKU\\(.+)$'  { $hive = [Microsoft.Win32.Registry]::Users;        $sub = $matches[1] }
+    }
+    if ($hive -and $sub) {
+        try {
+            Set-RegKeyFullControlRecursive -Hive $hive -SubPath $sub
+            $hive.DeleteSubKeyTree($sub, $false)
+        } catch {}
+        if (-not (Test-Path $Path)) { return }
+        & reg.exe delete "$regPath" /f *>$null    # final pass now that ACLs are open
+        if (-not (Test-Path $Path)) { return }
+    }
+
+    throw "Remove-Item failed ($orig); reg.exe failed ($out); SYSTEM delete returned '$sysResult'; ownership-takeover also failed. Key is protected at a level even ownership cannot clear."
+}
+
+# Robust file/folder delete. Locked files (e.g. a perfcounter DLL still loaded
+# by WmiPrvSE) are scheduled for deletion on the next reboot via MoveFileEx.
+# Returns: 'deleted' | 'scheduled' | 'failed:<message>'
+function Remove-PathRobust {
+    param([string]$Path)
+    $MOVEFILE_DELAY_UNTIL_REBOOT = 4
+
+    try { Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop; return 'deleted' }
+    catch { $err = $_.Exception.Message }
+
+    $scheduled = $false
+    try {
+        $items = Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+        $files = @($items | Where-Object { -not $_.PSIsContainer })
+        $dirs  = @($items | Where-Object {  $_.PSIsContainer }) | Sort-Object { $_.FullName.Length } -Descending
+        foreach ($it in $files) {
+            try { Remove-Item -LiteralPath $it.FullName -Force -ErrorAction Stop }
+            catch { if ([VmwCleanup.Native]::MoveFileEx($it.FullName, $null, $MOVEFILE_DELAY_UNTIL_REBOOT)) { $scheduled = $true } }
+        }
+        foreach ($d in $dirs) {
+            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
+            catch { if ([VmwCleanup.Native]::MoveFileEx($d.FullName, $null, $MOVEFILE_DELAY_UNTIL_REBOOT)) { $scheduled = $true } }
+        }
+        try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop }
+        catch { if ([VmwCleanup.Native]::MoveFileEx($Path, $null, $MOVEFILE_DELAY_UNTIL_REBOOT)) { $scheduled = $true } }
+    } catch {}
+
+    if (-not (Test-Path $Path)) { return 'deleted' }
+    if ($scheduled)             { return 'scheduled' }
+    return "failed:$err"
 }
 
 Write-Log "VMware Tools removal started on $($env:COMPUTERNAME) ($($Report.OS))"
@@ -259,6 +397,10 @@ if (-not $DryRun -and -not $Force) {
     }
 }
 
+# ======= main work — wrapped so the final report ALWAYS runs, even on a
+#         mid-script terminating error (so the window never just "jumps out") =
+try {
+
 # --------------------------------------------------------------------------- #
 #  1. Clean MSI uninstall (best effort)                                       #
 # --------------------------------------------------------------------------- #
@@ -351,13 +493,17 @@ foreach ($rk in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
 foreach ($f in $fileTargets) {
     if (-not (Test-Path $f)) { continue }
     if ($DryRun) { Write-Log "Would delete folder: $f"; $Report.FilesRemoved += "$f [would remove]"; continue }
-    try {
-        Remove-Item -Path $f -Recurse -Force -ErrorAction Stop
+    $res = Remove-PathRobust -Path $f
+    if ($res -eq 'deleted') {
         Write-Log "Deleted folder: $f" 'OK'
         $Report.FilesRemoved += $f
-    } catch {
-        Write-Log "Failed to delete folder '$f': $($_.Exception.Message)" 'ERROR'
-        $Report.Failures += "folder ${f}: $($_.Exception.Message)"
+    } elseif ($res -eq 'scheduled') {
+        Write-Log "Folder in use - scheduled for deletion on next reboot: $f" 'WARN'
+        $Report.ScheduledForReboot += $f
+    } else {
+        $m = $res -replace '^failed:',''
+        Write-Log "Failed to delete folder '$f': $m" 'ERROR'
+        $Report.Failures += "folder ${f}: $m"
     }
 }
 
@@ -426,6 +572,9 @@ if (-not $SkipDrivers) {
     }
 }
 
+}  # ======= end main work =======================================================
+finally {
+
 # --------------------------------------------------------------------------- #
 #  Final report                                                               #
 # --------------------------------------------------------------------------- #
@@ -453,28 +602,57 @@ Show-Section 'Folders removed'         $Report.FilesRemoved         'Green'
 Show-Section 'Autostart values removed' $Report.RunKeysRemoved      'Green'
 Show-Section 'Drivers removed'         $Report.DriversRemoved       'Green'
 Show-Section 'Ghost devices removed'   $Report.GhostDevicesRemoved  'Green'
+Show-Section 'Scheduled for deletion on REBOOT (was locked)' $Report.ScheduledForReboot 'Yellow'
 Show-Section 'PROTECTED - skipped because still IN USE' ($Report.ServicesSkippedInUse + $Report.DriversSkippedInUse) 'Yellow'
 Show-Section 'FAILURES'                $Report.Failures             'Red'
 
-Write-Host ''
-if ($Report.Failures.Count -eq 0) { Write-Log "Completed with no failures." 'OK' }
-else { Write-Log "Completed with $($Report.Failures.Count) failure(s) - see report above." 'WARN' }
+# ---- one-line summary with counts -----------------------------------------
+$removedCount = $Report.ServicesRemoved.Count + $Report.RegistryRemoved.Count +
+                $Report.FilesRemoved.Count    + $Report.RunKeysRemoved.Count  +
+                $Report.DriversRemoved.Count  + $Report.GhostDevicesRemoved.Count
+$skippedCount = $Report.ServicesSkippedInUse.Count + $Report.DriversSkippedInUse.Count
+$rebootCount  = $Report.ScheduledForReboot.Count
+$errCount     = $Report.Failures.Count
 
-if (($Report.ServicesSkippedInUse.Count + $Report.DriversSkippedInUse.Count) -gt 0) {
+Write-Host ''
+Write-Host '============================================================' -ForegroundColor Cyan
+$summary = "  DONE.  Removed: $removedCount   Errors: $errCount   Skipped (in use): $skippedCount   Reboot-pending: $rebootCount"
+if ($errCount -gt 0) { Write-Host $summary -ForegroundColor Yellow } else { Write-Host $summary -ForegroundColor Green }
+Write-Host '============================================================' -ForegroundColor Cyan
+
+Write-Host ''
+if ($errCount -eq 0) { Write-Log "Completed with no failures." 'OK' }
+else { Write-Log "Completed with $errCount failure(s) - see FAILURES above." 'WARN' }
+
+if ($skippedCount -gt 0) {
     Write-Host ''
     Write-Log "Some VMware drivers were KEPT because they are still in use by a present device." 'WARN'
-    Write-Log "This usually means the VM still boots/networks on a VMware virtual device." 'WARN'
+    Write-Log "This usually means the VM still has that VMware virtual device present." 'WARN'
     Write-Log "Switch the Proxmox disk to VirtIO-SCSI/SATA and the NIC to VirtIO/e1000, reboot, then re-run." 'WARN'
+}
+if ($rebootCount -gt 0) {
+    Write-Host ''
+    Write-Log "Some files were locked and will be removed automatically on the next reboot." 'WARN'
 }
 
 # Save the structured report next to the log
 $reportFile = [System.IO.Path]::ChangeExtension($LogPath, 'report.txt')
-$Report.GetEnumerator() | ForEach-Object {
-    if ($_.Value -is [array]) { "$($_.Key):`r`n" + (($_.Value | ForEach-Object { "  - $_" }) -join "`r`n") }
-    else { "$($_.Key): $($_.Value)" }
-} | Set-Content -Path $reportFile -Encoding UTF8 -ErrorAction SilentlyContinue
+try {
+    $Report.GetEnumerator() | ForEach-Object {
+        if ($_.Value -is [array]) { "$($_.Key):`r`n" + (($_.Value | ForEach-Object { "  - $_" }) -join "`r`n") }
+        else { "$($_.Key): $($_.Value)" }
+    } | Set-Content -Path $reportFile -Encoding UTF8 -ErrorAction SilentlyContinue
+} catch {}
 
 Write-Host ''
 Write-Log "Log saved to:    $LogPath" 'OK'
 Write-Log "Report saved to: $reportFile" 'OK'
 if (-not $DryRun) { Write-Log "REBOOT the VM to complete removal." 'OK' }
+
+# Keep the window open so the report can be read, unless told not to.
+if (-not $NoPause) {
+    Write-Host ''
+    try { Read-Host 'Finished. Press Enter to close this window' | Out-Null } catch {}
+}
+
+}  # ======= end finally / end main work =========================================
