@@ -50,6 +50,9 @@
     .\Remove-VMwareTools-Proxmox.ps1              # interactive
 .EXAMPLE
     .\Remove-VMwareTools-Proxmox.ps1 -Force       # unattended
+
+.NOTES
+    Version: 1.0.1
 #>
 [CmdletBinding()]
 param(
@@ -62,6 +65,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+$ScriptVersion = '1.0.1'
 
 # --------------------------------------------------------------------------- #
 #  Win32 helpers (compiled once):                                             #
@@ -102,6 +106,7 @@ if (-not ('VmwCleanup.Native' -as [type])) {
 #  Report container + logging                                                 #
 # --------------------------------------------------------------------------- #
 $Report = [ordered]@{
+    Version              = $ScriptVersion
     StartedAt            = Get-Date
     Computer             = $env:COMPUTERNAME
     OS                   = (Get-CimInstance Win32_OperatingSystem).Caption
@@ -284,7 +289,7 @@ function Remove-PathRobust {
     return "failed:$err"
 }
 
-Write-Log "VMware Tools removal started on $($env:COMPUTERNAME) ($($Report.OS))"
+Write-Log "VMware Tools removal v$ScriptVersion started on $($env:COMPUTERNAME) ($($Report.OS))"
 Write-Log "Mode: $($Report.Mode).  Log file: $LogPath"
 
 # --------------------------------------------------------------------------- #
@@ -590,6 +595,7 @@ Write-Host ''
 Write-Host '############################################################' -ForegroundColor Cyan
 Write-Host '#                 VMWARE TOOLS REMOVAL REPORT              #' -ForegroundColor Cyan
 Write-Host '############################################################' -ForegroundColor Cyan
+Write-Host ("Version  : {0}" -f $Report.Version)
 Write-Host ("Computer : {0}" -f $Report.Computer)
 Write-Host ("OS       : {0}" -f $Report.OS)
 Write-Host ("Mode     : {0}" -f $Report.Mode)

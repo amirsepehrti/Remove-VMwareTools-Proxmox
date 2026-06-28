@@ -1,5 +1,7 @@
 # Remove-VMwareTools-Proxmox
 
+**Version 1.0.1**
+
 A PowerShell script that **safely** removes leftover VMware Tools components from a
 Windows guest after it has been migrated (V2V) from **VMware ESXi** to **Proxmox VE**.
 
@@ -188,6 +190,20 @@ VirtIO/e1000, reboot, then re‑run for a fully clean result.
 - A **reboot** is required to finalise removal.
 
 ---
+
+## Changelog
+
+### 1.0.1
+- Tier 4 registry deletion: take ownership of `TrustedInstaller`‑owned subkeys
+  (fixes `vm3dmp_loader` that even SYSTEM could not remove)
+- Locked files are scheduled for deletion on reboot via `MoveFileEx` instead of failing
+- Main body wrapped in `try/finally` so the report always prints; added a one‑line
+  count summary and an end‑of‑run pause (with `-NoPause` for wrappers)
+- Script version is now shown in the log, the console report and the report file
+
+### 1.0.0
+- Initial release: safe, in‑use‑driver‑protected VMware Tools cleanup with a
+  three‑tier registry delete, driver/ghost‑device removal, and reporting
 
 ## License
 
